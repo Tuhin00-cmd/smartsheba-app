@@ -65,8 +65,8 @@ jobs:
                   applicationId 'com.smartsheba.app'
                   minSdk 24
                   targetSdk 34
-                  versionCode 10
-                  versionName '10.0'
+                  versionCode 11
+                  versionName '11.0'
               }
               buildTypes {
                   release { minifyEnabled false }
@@ -111,6 +111,7 @@ jobs:
           import android.app.Activity;
           import android.app.AlertDialog;
           import android.app.DownloadManager;
+          import android.content.ContentValues;
           import android.content.Context;
           import android.content.Intent;
           import android.content.pm.PackageManager;
@@ -118,9 +119,13 @@ jobs:
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
           import android.view.ViewGroup;
           import android.webkit.CookieManager;
+          import android.webkit.JavascriptInterface;
           import android.webkit.JsPromptResult;
+          import android.webkit.MimeTypeMap;
           import android.webkit.JsResult;
           import android.webkit.URLUtil;
           import android.webkit.ValueCallback;
@@ -132,6 +137,10 @@ jobs:
           import android.webkit.WebViewClient;
           import android.widget.EditText;
           import android.widget.Toast;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.OutputStream;
+          import java.net.URLDecoder;
 
           public class MainActivity extends Activity {
               private WebView w;
@@ -231,26 +240,111 @@ jobs:
                       }
                   });
 
-                  w.setDownloadListener((url, ua, cd, mime, len) -> {
-                      try {
-                          DownloadManager.Request q = new DownloadManager.Request(Uri.parse(url));
-                          String ck = CookieManager.getInstance().getCookie(url);
-                          if (ck != null) q.addRequestHeader("Cookie", ck);
-                          q.addRequestHeader("User-Agent", ua);
-                          String fn = URLUtil.guessFileName(url, cd, mime);
-                          q.setTitle(fn);
-                          q.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
-                          q.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fn);
-                          ((DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE)).enqueue(q);
-                          Toast.makeText(this, "ডাউনলোড শুরু হয়েছে", Toast.LENGTH_SHORT).show();
-                      } catch (Exception e) {
-                          Toast.makeText(this, "ডাউনলোড করা যায়নি", Toast.LENGTH_SHORT).show();
-                      }
-                  });
+                            w.addJavascriptInterface(new Bridge(), "SmartApp");
 
+                            w.setDownloadListener((url, ua, cd, mime, len) -> {
+                                try {
+                                    if (url.startsWith("data:")) {
+                                        final String d = url;
+                                        final String c = cd;
+                                        new Thread(() -> saveDataUrl(d, mime)).start();
+                                        return;
+                                    }
+                                    if (url.startsWith("blob:")) {
+                                        String m = mime == null ? "" : mime.replace("'", "");
+                                        String js = "(function(){try{var x=new XMLHttpRequest();x.open('GET','" + url + "',true);"
+                                                + "x.responseType='blob';"
+                                                + "x.onload=function(){var r=new FileReader();"
+                                                + "r.onloadend=function(){SmartApp.saveBase64(r.result,'" + m + "');};"
+                                                + "r.readAsDataURL(x.response);};"
+                                                + "x.onerror=function(){SmartApp.fail();};x.send();}catch(e){SmartApp.fail();}})();";
+                                        w.evaluateJavascript(js, null);
+                                        return;
+                                    }
+                                    DownloadManager.Request q = new DownloadManager.Request(Uri.parse(url));
+                                    String ck = CookieManager.getInstance().getCookie(url);
+                                    if (ck != null) q.addRequestHeader("Cookie", ck);
+                                    q.addRequestHeader("User-Agent", ua);
+                                    String ref = w.getUrl();
+                                    if (ref != null) q.addRequestHeader("Referer", ref);
+                                    String fn = URLUtil.guessFileName(url, cd, mime);
+                                    q.setTitle(fn);
+                                    q.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED);
+                                    q.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fn);
+                                    ((DownloadManager) getSystemService(Context.DOWNLOAD_SERVICE)).enqueue(q);
+                                    Toast.makeText(this, "ডাউনলোড শুরু হয়েছে", Toast.LENGTH_SHORT).show();
+                                } catch (Exception e) {
+                                    Toast.makeText(this, "ডাউনলোড করা যায়নি", Toast.LENGTH_SHORT).show();
+                                }
+                            });
                   if (b != null) w.restoreState(b); else w.loadUrl(site);
               }
 
+                        private class Bridge {
+                            @JavascriptInterface
+                            public void saveBase64(String dataUrl, String mime) {
+                                saveDataUrl(dataUrl, mime);
+                            }
+
+                            @JavascriptInterface
+                            public void fail() {
+                                toast("ডাউনলোড করা যায়নি");
+                            }
+                        }
+
+                        private void toast(final String m) {
+                            runOnUiThread(() -> Toast.makeText(MainActivity.this, m, Toast.LENGTH_LONG).show());
+                        }
+
+                        private void saveDataUrl(String dataUrl, String mimeHint) {
+                            try {
+                                int comma = dataUrl.indexOf(',');
+                                if (!dataUrl.startsWith("data:") || comma < 0) { toast("ডাউনলোড করা যায়নি"); return; }
+                                String meta = dataUrl.substring(5, comma);
+                                String mime = meta.split(";")[0];
+                                if (mime.isEmpty()) mime = (mimeHint == null || mimeHint.isEmpty()) ? "application/octet-stream" : mimeHint;
+                                byte[] bytes;
+                                if (meta.contains(";base64")) bytes = Base64.decode(dataUrl.substring(comma + 1), Base64.DEFAULT);
+                                else bytes = URLDecoder.decode(dataUrl.substring(comma + 1), "UTF-8").getBytes("UTF-8");
+                                String ext = MimeTypeMap.getSingleton().getExtensionFromMimeType(mime);
+                                if (ext == null) ext = mime.contains("pdf") ? "pdf" : "bin";
+                                String fn = "SmartSheba_" + System.currentTimeMillis() + "." + ext;
+                                Uri opened = null;
+                                if (Build.VERSION.SDK_INT >= 29) {
+                                    ContentValues cv = new ContentValues();
+                                    cv.put(MediaStore.Downloads.DISPLAY_NAME, fn);
+                                    cv.put(MediaStore.Downloads.MIME_TYPE, mime);
+                                    cv.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
+                                    Uri u = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+                                    if (u == null) throw new Exception("insert failed");
+                                    OutputStream os = getContentResolver().openOutputStream(u);
+                                    os.write(bytes);
+                                    os.close();
+                                    opened = u;
+                                } else {
+                                    File dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS);
+                                    dir.mkdirs();
+                                    FileOutputStream os = new FileOutputStream(new File(dir, fn));
+                                    os.write(bytes);
+                                    os.close();
+                                }
+                                toast("ডাউনলোড হয়েছে: Downloads/" + fn);
+                                if (opened != null) {
+                                    final Uri ou = opened;
+                                    final String om = mime;
+                                    runOnUiThread(() -> {
+                                        try {
+                                            Intent i = new Intent(Intent.ACTION_VIEW);
+                                            i.setDataAndType(ou, om);
+                                            i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                                            startActivity(i);
+                                        } catch (Exception ignored) { }
+                                    });
+                                }
+                            } catch (Exception e) {
+                                toast("ডাউনলোড করা যায়নি");
+                            }
+                        }
               @Override
               protected void onActivityResult(int req, int res, Intent data) {
                   if (req == FC && fileCb != null) {
@@ -293,5 +387,5 @@ jobs:
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: SmartSheba-V10-APK
+          name: SmartSheba-V11-APK
           path: proj/app/build/outputs/apk/debug/*.apk
